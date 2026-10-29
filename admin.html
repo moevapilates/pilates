@@ -546,10 +546,7 @@ try{
     <p style="font-size:13px;color:var(--accent);margin-bottom:16px">Rezerviraj <strong id="recurringClientName"></strong> za isti termin več tednov vnaprej.</p>
     <div class="form-group"><label>Dan v tednu</label>
       <select id="recurringDay">
-        <option value="1">Ponedeljek (20:00)</option>
-        <option value="2">Torek (20:00)</option>
-        <option value="3">Sreda (18:00)</option>
-        <option value="4">Četrtek (20:00)</option>
+        <option value="">Nalagam termine...</option>
       </select>
     </div>
     <div class="form-group"><label>Za koliko tednov vnaprej</label>
@@ -695,7 +692,13 @@ function getCalValue(id){
 function clearCal(id){ setCalValue(id,''); }
 
 // ── API ───────────────────────────────────────────────────────
-async function api(action, params={}) {
+// Predpomnilnik: podatki se ne nalagajo znova ob vsakem preklopu zavihka
+const API_CACHE = {};          // action -> {t, data}
+const API_INFLIGHT = {};       // action -> Promise (ne pošiljaj istega klica dvakrat hkrati)
+const CACHE_MS = 60000;        // 60 s
+function apiCacheClear(){ Object.keys(API_CACHE).forEach(k=>delete API_CACHE[k]); }
+
+async function apiRaw(action, params={}) {
   if(!API_URL) return null;
   const url = API_URL + '?action=' + action + Object.entries(params).map(([k,v])=>`&${k}=${encodeURIComponent(v)}`).join('');
   try {
@@ -707,9 +710,47 @@ async function api(action, params={}) {
     return null;
   }
 }
+
+async function api(action, params={}) {
+  const cacheable = Object.keys(params).length===0 && action.startsWith('get');
+  if(!cacheable) return apiRaw(action, params);
+  const c = API_CACHE[action];
+  if(c && Date.now()-c.t < CACHE_MS) return c.data;
+  if(API_INFLIGHT[action]) return API_INFLIGHT[action];
+  const pr = apiRaw(action).then(d=>{
+    if(d && !d.error) API_CACHE[action] = {t:Date.now(), data:d};
+    delete API_INFLIGHT[action];
+    return d;
+  });
+  API_INFLIGHT[action] = pr;
+  return pr;
+}
+
+// Naloži VSE podatke v enem klicu (getAll). Če skripta tega še ne pozna, vrne false.
+let IMA_GETALL = true;
+async function naloziVse(){
+  if(!IMA_GETALL) return false;
+  if(API_INFLIGHT.__all) return API_INFLIGHT.__all;
+  const pr = apiRaw('getAll').then(d=>{
+    delete API_INFLIGHT.__all;
+    if(!d || d.error || !d.slots){ if(d && d.error) IMA_GETALL = false; return false; }
+    const t = Date.now();
+    API_CACHE.getDashboard = {t, data:d.dashboard};
+    API_CACHE.getSlots     = {t, data:d.slots};
+    API_CACHE.getBookings  = {t, data:d.bookings};
+    API_CACHE.getClients   = {t, data:d.clients};
+    API_CACHE.getPayments  = {t, data:d.payments};
+    if(d.settings) API_CACHE.getSettings = {t, data:d.settings};
+    return true;
+  });
+  API_INFLIGHT.__all = pr;
+  return pr;
+}
+
 async function apiPost(data) {
   if(!API_URL) return null;
   const r = await fetch(API_URL, {method:'POST', body:JSON.stringify(data)});
+  apiCacheClear(); // podatki so se spremenili — naslednje nalaganje vzame sveže
   return r.json();
 }
 
@@ -1247,7 +1288,8 @@ async function delPayment(id) {
 
 // ── DASHBOARD ─────────────────────────────────────────────────
 async function loadDashboard() {
-  // Kliči zaporedno (ne vse hkrati) — zanesljivejše, Apps Script ne zavrne
+  // Najprej poskusi vse naložiti v enem klicu (hitro); sicer posamezni klici
+  await naloziVse();
   const dash = await api('getDashboard');
   if(!dash){
     // Poskusi še enkrat (zbudi speči Apps Script)
@@ -1297,19 +1339,54 @@ function openRecurring(clientId, clientName) {
   document.getElementById('recurringClientId').value = clientId;
   document.getElementById('recurringClientName').textContent = clientName;
   openModal('recurringModal');
+  napolniRecurringTermine();
+}
+
+// Seznam tedenskih terminov (dan + ura + lokacija) zgradimo iz prihodnjih terminov v bazi,
+// tako da se novi termini (npr. Izola) pokažejo samodejno.
+async function napolniRecurringTermine() {
+  const sel = document.getElementById('recurringDay');
+  const vsi = await api('getSlots');
+  const DNEVI = ['Nedelja','Ponedeljek','Torek','Sreda','Četrtek','Petek','Sobota'];
+  const danes = new Date().toISOString().slice(0,10);
+  const kombinacije = {};
+  (vsi||[]).forEach(x=>{
+    if(!x.datum || !x.cas || x.datum < danes) return;
+    if(x.aktiven===false || x.aktiven==='false') return;
+    const dan = new Date(x.datum+'T12:00:00').getDay();
+    const key = dan+'|'+x.cas+'|'+(x.naziv||'');
+    kombinacije[key] = (kombinacije[key]||0) + 1;
+  });
+  const keys = Object.keys(kombinacije).sort((a,b)=>{
+    const [da,ca]=a.split('|'),[db,cb]=b.split('|');
+    return ((+da||7)-(+db||7)) || ca.localeCompare(cb);
+  });
+  if(!keys.length){ sel.innerHTML='<option value="">Ni prihodnjih terminov</option>'; return; }
+  sel.innerHTML = keys.map(k=>{
+    const [dan,cas,naziv]=k.split('|');
+    const lok = lokacijaIme(naziv);
+    return `<option value="${k.replace(/"/g,'&quot;')}">${DNEVI[dan]} ${cas}${lok?' · '+lok:''} (${kombinacije[k]}×)</option>`;
+  }).join('');
+}
+function lokacijaIme(naziv){
+  const n=(naziv||'').toLowerCase();
+  if(n.includes('izola')||n.includes('tbox')) return 'TBox Izola';
+  return naziv && naziv!=='Pilates' ? naziv : 'Portorož';
 }
 async function saveRecurring() {
   const clientId = document.getElementById('recurringClientId').value;
-  const dan = document.getElementById('recurringDay').value;
+  const izbira = document.getElementById('recurringDay').value;
+  if(!izbira){ alert('Izberi termin.'); return; }
+  const [dan, cas, naziv] = izbira.split('|');
   const tednov = document.getElementById('recurringWeeks').value;
-  const casMap = {'1':'20:00','2':'20:00','3':'18:00','4':'20:00'};
   const btn = event.target;
   btn.textContent='Rezerviram...'; btn.disabled=true;
   const r = await apiPost({
     action:'ponavljajocaRezervacija',
     client_id: clientId,
     dan_v_tednu: dan,
-    cas: casMap[dan],
+    cas: cas,
+    naziv: naziv,
     tednov: tednov
   });
   btn.textContent='Rezerviraj vse'; btn.disabled=false;
@@ -1324,8 +1401,9 @@ let trenutniPaketi = []; // [{ime, ure}]
 
 async function loadSettings() {
   try {
-    const r = await fetch(API_URL + '?action=getSettings');
-    const s = await r.json();
+    await naloziVse();
+    const s = await api('getSettings');
+    if(!s) throw new Error('ni podatkov');
     document.getElementById('setOdpovedUre').value = s.odpoved_ure ?? 4;
     trenutniPaketi = s.paketi || [];
     renderPaketiSeznam();
