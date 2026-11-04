@@ -396,6 +396,15 @@ try{
     <thead><tr><th>Stranka</th><th>Kontakt</th><th>Termin</th><th>Status</th><th>Prisotnost</th><th></th></tr></thead>
     <tbody id="bookingsTable"><tr><td colspan="6" class="loading">Nalagam...</td></tr></tbody>
   </table></div>
+
+  <!-- ČAKALNA LISTA (upošteva iste filtre: datum, obdobje, stranka) -->
+  <div class="section-header" style="margin-top:28px">
+    <div class="section-title">⏳ Čakalna lista <span id="waitlistCount" style="font-size:13px;color:var(--accent);font-weight:400"></span></div>
+  </div>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Termin</th><th>Zasedenost</th><th>#</th><th>Stranka</th><th>Kontakt</th><th>Prijava</th><th></th></tr></thead>
+    <tbody id="waitlistTable"><tr><td colspan="7" class="loading">Nalagam...</td></tr></tbody>
+  </table></div>
 </div>
 
 <!-- PAYMENTS -->
@@ -1028,10 +1037,12 @@ async function deleteSlot(id) {
 }
 
 // ── BOOKINGS ──────────────────────────────────────────────────
+let waitlist = [];
 async function loadBookings() {
-  const [b,s,c]=await Promise.all([api('getBookings'),api('getSlots'),api('getClients')]);
+  const [b,s,c,w]=await Promise.all([api('getBookings'),api('getSlots'),api('getClients'),api('getWaitlist')]);
   if(!b){noApi('bookingsTable',6);return;}
   bookings=b; slots=s||slots; if(c) clients=c;
+  waitlist=Array.isArray(w)?w:[];
   napolniStrankeFilter();
   renderBookings();
 }
@@ -1114,6 +1125,8 @@ function renderBookings() {
     return pf==='past' ? kb.localeCompare(ka) : ka.localeCompare(kb);
   });
 
+  renderWaitlist(df, pf, cf, danesStr);
+
   // Števec
   const potrjenih=list.filter(b=>b.status==='potrjena').length;
   const odpovedanih=list.filter(b=>b.status==='odpovedana').length;
@@ -1157,6 +1170,81 @@ function renderBookings() {
     </tr>`;
   }).join('');
 }
+// ── ČAKALNA LISTA ─────────────────────────────────────────────
+function escH(t){ return String(t==null?'':t).replace(/[&<>"']/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m])); }
+// Slovenska dvojina/množina: 1 oseba, 2 osebi, 3-4 osebe, 5+ oseb
+function sklon(n,e,d,m3,m5){ const k=n%100; return k===1?e:k===2?d:(k===3||k===4)?m3:m5; }
+function renderWaitlist(df, pf, cf, danesStr) {
+  const tbody=document.getElementById('waitlistTable');
+  if(!tbody) return;
+  const stranka=cf?(clients||[]).find(c=>c.ime===cf):null;
+  const norm=t=>String(t||'').replace(/[\s\/+-]/g,'').replace(/^0+/,'');
+  const telN=stranka?norm(stranka.telefon):'';
+  const emailN=stranka?String(stranka.email||'').trim().toLowerCase():'';
+
+  // Vrstni red na listi = vrstni red v tabeli (prvi prijavljeni je prvi obveščen)
+  const poTerminu={};
+  waitlist.forEach((w,i)=>{ (poTerminu[w.slot_id]=poTerminu[w.slot_id]||[]).push({...w,_i:i}); });
+
+  let vrstice=[];
+  Object.keys(poTerminu).forEach(sid=>{
+    const s=slots.find(x=>String(x.id)===String(sid));
+    poTerminu[sid].forEach((w,idx)=>vrstice.push({w, s, mesto:idx+1}));
+  });
+
+  vrstice=vrstice.filter(({w,s})=>{
+    if(df) return s && s.datum===df;
+    if(!s||!s.datum) return pf==='all';
+    if(pf==='today' && s.datum!==danesStr) return false;
+    if(pf==='upcoming' && s.datum<danesStr) return false;
+    if(pf==='past' && s.datum>=danesStr) return false;
+    return true;
+  }).filter(({w})=>{
+    if(!cf) return true;
+    return w.ime===cf || (telN && norm(w.telefon)===telN) ||
+      (emailN && String(w.email||'').trim().toLowerCase()===emailN);
+  });
+
+  vrstice.sort((a,b)=>{
+    const ka=a.s?(a.s.datum+a.s.cas):'9999', kb=b.s?(b.s.datum+b.s.cas):'9999';
+    const c=pf==='past'?kb.localeCompare(ka):ka.localeCompare(kb);
+    return c || (a.mesto-b.mesto);
+  });
+
+  const terminov=new Set(vrstice.map(v=>v.w.slot_id)).size;
+  document.getElementById('waitlistCount').textContent =
+    vrstice.length?`· ${vrstice.length} ${sklon(vrstice.length,'oseba','osebi','osebe','oseb')} za ${terminov} ${sklon(terminov,'termin','termina','termine','terminov')}`:'';
+
+  if(!vrstice.length){
+    tbody.innerHTML=`<tr><td colspan="7"><div class="empty"><div class="empty-icon">⏳</div><p>Za izbrano obdobje ni nikogar na čakalni listi.</p></div></td></tr>`;
+    return;
+  }
+  let prejsnji=null;
+  tbody.innerHTML=vrstice.map(({w,s,mesto})=>{
+    const nov = w.slot_id!==prejsnji; prejsnji=w.slot_id;
+    const termin = s ? `${fmtDMYDan(s.datum)} ${s.cas}<div class="td-muted">${escH(lokacijaIme(s.naziv))}</div>` : '<span class="td-muted">Termin ne obstaja več</span>';
+    const zased = s ? (()=>{const full=parseInt(s.rezervirano||0)>=parseInt(s.max_mest||1);
+      return `<span class="badge ${full?'badge-full':'badge-free'}">${s.rezervirano||0}/${s.max_mest||1}${full?' 🔴 Zaseden':' 🟢 Prosto'}</span>`;})() : '';
+    const kontakt=[w.telefon,w.email].filter(Boolean).map(escH).join('<br>')||'<span class="td-muted">—</span>';
+    return `<tr${nov?' style="border-top:2px solid var(--border, #e5ddd5)"':''}>
+      <td>${nov?termin:''}</td>
+      <td>${nov?zased:''}</td>
+      <td><strong>${mesto}.</strong></td>
+      <td class="td-name">${escH(w.ime)||'—'}</td>
+      <td>${kontakt}</td>
+      <td class="td-muted">${w.datum_prijave?fmtDMY(w.datum_prijave):''}</td>
+      <td><button class="btn btn-outline btn-sm" onclick="odstraniIzCakalne('${escH(w.id)}')">Odstrani</button></td>
+    </tr>`;
+  }).join('');
+}
+async function odstraniIzCakalne(id) {
+  const w=waitlist.find(x=>String(x.id)===String(id));
+  if(!confirm(`Odstrani ${w?w.ime:''} s čakalne liste?`)) return;
+  const r=await apiPost({action:'removeWaitlist', id});
+  if(r?.error){ alert('⚠ ' + r.error); return; }
+  loadBookings();
+}
+
 async function oznaciPrisotnost(id, prisoten) {
   const r = await apiPost({action:'oznaciPrisotnost', id, prisoten});
   if(r?.error){ alert('⚠ ' + r.error); return; }
