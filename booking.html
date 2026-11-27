@@ -237,7 +237,7 @@ input:focus{border-color:var(--sage);background:white}
     </div>
     <div style="display:flex;align-items:center;gap:10px">
       <span style="width:16px;height:16px;border-radius:4px;background:#C08552;flex-shrink:0"></span>
-      <span><strong>Trim kabinet – teniška igrišča, Portorož</strong> · srede 18:00</span>
+      <span><strong>Trim kabinet – teniška igrišča, Portorož</strong> · srede 17:45–18:45</span>
     </div>
     <div style="display:flex;align-items:center;gap:10px">
       <span style="width:16px;height:16px;border-radius:4px;background:#7B9BB3;flex-shrink:0"></span>
@@ -386,7 +386,7 @@ function slotLokacija(s) {
   }
   const d = new Date(s.datum + 'T00:00:00');
   const dan = d.getDay(); // 0=ned,1=pon,2=tor,3=sre,4=čet
-  // Sreda 18:00 → Trim kabinet
+  // Sreda 17:45 → Trim kabinet
   if (dan === 3) return { ime: 'Trim kabinet, Portorož', barva: '#C08552' };
   // Torek in četrtek 20:00 → Tonus fit Marina
   if (dan === 2 || dan === 4) return { ime: 'Tonus fit Marina, Portorož', barva: '#8A9E8C' };
